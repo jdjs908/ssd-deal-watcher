@@ -1,1 +1,42 @@
+name: Drive deal watcher
 
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes: Best Buy, Slickdeals, Reddit
+    - cron: "0 14,2 * * *"   # twice a day: also runs the optional Google Shopping search
+  workflow_dispatch:          # lets you press "Run workflow" manually
+
+permissions:
+  contents: write             # needed so the bot can save seen.json
+
+concurrency:
+  group: drive-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run watcher
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          SERPAPI_RUN: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '0 14,2 * * *') && '1' || '0' }}
+        run: python watcher.py
+
+      - name: Save seen deals
+        run: |
+          git config user.name "drive-deal-bot"
+          git config user.email "drive-deal-bot@users.noreply.github.com"
+          git add seen.json
+          git diff --cached --quiet || (git commit -m "Update seen deals" && git push)
