@@ -9,6 +9,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -16,7 +17,9 @@ from pathlib import Path
 import requests
 
 # ----------------------- SETTINGS (edit these) -----------------------
-MAX_PER_TB = 100.0            # max dollars per terabyte
+MAX_PER_TB = 100.0            # max dollars per terabyte...
+MAX_TOTAL_PRICE = 220.0       # ...OR any drive (MIN_TB or bigger) at or under this total price
+MIN_DEAL_SCORE_OVER_CAP = 0.0 # optional: drives over the $/TB cap (let in by the total price) need at least this deal score
 MIN_TB = 1.0                  # smallest drive size to consider
 MAX_ALERTS_PER_RUN = 15       # keeps the first run from flooding Discord
 ALLOW_NVME = True             # M.2 NVMe SSDs (plug straight into the motherboard)
@@ -24,6 +27,7 @@ ALLOW_SATA_SSD = True         # 2.5" SATA SSDs (uses the SATA cables in the PC b
 ALLOW_HDD = False            # 3.5" hard drives - OFF (SSDs only)
 ALLOW_UNKNOWN_BRANDS = False  # False = only alert on models from the quality lists below
 
+MAX_BACKTEST_ALERTS = 20      # how many sample deals a backtest posts to Discord
 MAX_DEAL_AGE_HOURS = 48       # ignore deal posts older than this (Slickdeals / Reddit)
 
 # eBay safety rules (only used if eBay keys are set): brand-new items from proven sellers only
@@ -41,6 +45,7 @@ TYPICAL_PER_TB = {"nvme": 110.0, "sata_ssd": 110.0, "hdd": 30.0}
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
 BESTBUY_KEY = os.environ.get("BESTBUY_API_KEY", "")
 SERPAPI_KEY = os.environ.get("SERPAPI_KEY", "")      # optional: Google Shopping (Amazon, Walmart, Newegg...)
+BACKTEST = os.environ.get("BACKTEST", "0") == "1"       # one-time test mode (see main)
 EBAY_ID = os.environ.get("EBAY_CLIENT_ID", "")           # optional: eBay Browse API
 EBAY_SECRET = os.environ.get("EBAY_CLIENT_SECRET", "")
 SERPAPI_RUN = os.environ.get("SERPAPI_RUN", "0") == "1"  # only true on the few scheduled runs that use it
@@ -172,37 +177,59 @@ def perf_score(kind, n):
     return float(DEFAULT_PERF[kind])
 
 
-def evaluate(item):
+NEAR_MISSES = []      # quality drives priced just over your cap (shown in the backtest report)
+QUALITY_MISSES = []   # cheap enough, but not on the quality list (shown in the backtest report)
+
+
+def evaluate_reason(item):
+    """Returns (deal, "match") or (None, why-it-was-rejected)."""
     name = item["name"]
     n = name.lower()
     price = item.get("price")
-    if not price or price <= 0 or EXCLUDE.search(n):
-        return None
+    if not price or price <= 0:
+        return None, "no price found"
+    if EXCLUDE.search(n):
+        return None, "excluded keyword (external / used / parts / etc.)"
     store = item.get("store", "") or ""
     if BAD_STORES.search(store):
-        return None
+        return None, "store not allowed"
     if item.get("source") == "Google Shopping" and not TRUSTED_STORES.search(store):
-        return None
+        return None, "store not on trusted list"
     if re.search("ebay", store, re.I) and item.get("source") != "eBay":
-        return None  # eBay is only allowed through the vetted-seller check
+        return None, "eBay listing not from vetted-seller search"
     kind = classify(n)
-    if kind is None or not ALLOWED[kind]:
-        return None
+    if kind is None:
+        return None, "not an internal SSD"
+    if not ALLOWED[kind]:
+        return None, "drive type turned off"
     tb = capacity_tb(name)
-    if tb is None or tb < MIN_TB:
-        return None
-    if not is_quality(kind, n):
-        return None
+    if tb is None:
+        return None, "no capacity found in title"
+    if tb < MIN_TB:
+        return None, "under minimum size"
     per_tb = price / tb
-    if per_tb > MAX_PER_TB:
-        return None
+    quality = is_quality(kind, n)
+    within_cap = per_tb <= MAX_PER_TB or price <= MAX_TOTAL_PRICE
+    if not within_cap:
+        if quality:
+            NEAR_MISSES.append((per_tb, name, price, item.get("source")))
+        return None, "over both the $/TB cap and the total-price cap"
+    if not quality:
+        QUALITY_MISSES.append((per_tb, name, price, item.get("source")))
+        return None, "not on quality list"
     if item.get("source") == "eBay" and per_tb < EBAY_MIN_PLAUSIBLE_PER_TB:
-        return None
+        return None, "eBay price too good to be true"
     deal = deal_score(kind, per_tb, price, item.get("regular"))
+    if per_tb > MAX_PER_TB and deal < MIN_DEAL_SCORE_OVER_CAP:
+        return None, "over the $/TB cap with a low deal score"
     perf = perf_score(kind, n)
     # sort key: mostly deal quality, with performance as a tiebreaker
     return {**item, "kind": kind, "tb": tb, "per_tb": per_tb,
-            "deal": deal, "perf": perf, "rank": deal * 0.6 + perf * 0.4}
+            "deal": deal, "perf": perf, "rank": deal * 0.6 + perf * 0.4}, "match"
+
+
+def evaluate(item):
+    return evaluate_reason(item)[0]
 
 
 # ----------------------------- sources -----------------------------
@@ -283,13 +310,12 @@ def fetch_slickdeals():
     return out
 
 
-def fetch_reddit():
+def fetch_reddit(url="https://www.reddit.com/r/buildapcsales/new.rss?limit=100"):
     """r/buildapcsales: deal posts for Amazon, Newegg, Walmart, B&H, Micro Center, etc."""
     out = []
     ns = {"a": "http://www.w3.org/2005/Atom"}
     try:
-        r = requests.get("https://www.reddit.com/r/buildapcsales/new.rss?limit=100",
-                         headers=HEADERS, timeout=30)
+        r = requests.get(url, headers=HEADERS, timeout=30)
         r.raise_for_status()
         root = ET.fromstring(r.content)
         for e in root.findall("a:entry", ns):
@@ -485,26 +511,76 @@ def post_to_discord(deal):
     return False
 
 
+def post_text(text):
+    print(text)
+    if not WEBHOOK:
+        return
+    try:
+        requests.post(WEBHOOK, json={"content": text[:1900]}, timeout=30)
+    except Exception as ex:
+        print(f"Could not post report: {ex}")
+
+
+def build_report(stats):
+    lines = ["**BACKTEST REPORT** (old deals allowed, seen-list ignored, nothing saved)"]
+    for src, c in sorted(stats.items()):
+        fetched, matched = c["fetched"], c["match"]
+        rejects = [(k, v) for k, v in c.most_common() if k not in ("fetched", "match")]
+        why = "; ".join(f"{v} {k}" for k, v in rejects[:4]) or "none"
+        lines.append(f"- **{src}**: {fetched} listings, **{matched} matched**. Rejected: {why}")
+    if not stats:
+        lines.append("- No listings came back from any source. Check your secrets and the Actions log.")
+    if QUALITY_MISSES:
+        lines.append("\nCheap SSDs skipped for not being on the quality list (is the list too strict?):")
+        for per_tb, name, price, src in sorted(QUALITY_MISSES)[:5]:
+            lines.append(f"  - ${price:,.0f} (${per_tb:.0f}/TB) {name[:70]} [{src}]")
+    if NEAR_MISSES:
+        lines.append("\nQuality drives just over your price caps (are they too tight?):")
+        for per_tb, name, price, src in sorted(NEAR_MISSES)[:5]:
+            lines.append(f"  - ${price:,.0f} (${per_tb:.0f}/TB) {name[:70]} [{src}]")
+    return "\n".join(lines)
+
+
 def main():
-    seen = load_seen()
+    seen = {} if BACKTEST else load_seen()
     items = fetch_bestbuy() + fetch_slickdeals() + fetch_reddit() + fetch_google_shopping() + fetch_ebay()
+    if BACKTEST:  # also pull the last month of r/buildapcsales SSD posts
+        items += fetch_reddit("https://www.reddit.com/r/buildapcsales/search.rss"
+                              "?q=ssd&restrict_sr=on&sort=new&t=month&limit=100")
     print(f"Fetched {len(items)} listings")
 
-    fresh = [it for it in items if is_fresh(it)]
-    print(f"{len(items) - len(fresh)} old deal posts ignored")
+    if BACKTEST:
+        fresh = items  # keep old posts on purpose
+    else:
+        fresh = [it for it in items if is_fresh(it)]
+        print(f"{len(items) - len(fresh)} old deal posts ignored")
 
-    deals = {}
+    stats, deals = {}, {}
     for it in fresh:
-        d = evaluate(it)
+        c = stats.setdefault(it.get("source", "?"), Counter())
+        c["fetched"] += 1
+        d, reason = evaluate_reason(it)
+        c[reason] += 1
         if d:
             deals[d["id"]] = d
     print(f"{len(deals)} match your criteria")
+
+    now = time.time()
+    if BACKTEST:
+        post_text(build_report(stats))
+        top = sorted(deals.values(), key=lambda d: d["rank"], reverse=True)[:MAX_BACKTEST_ALERTS]
+        for d in top:
+            d["detected"] = now
+            d["name"] = "[BACKTEST] " + d["name"]
+            post_to_discord(d)
+            time.sleep(1)
+        print("Backtest finished - nothing was saved to seen.json.")
+        return
 
     new = [d for d in deals.values() if is_new(d, seen)]
     new.sort(key=lambda d: d["rank"], reverse=True)
     print(f"{len(new)} are new")
 
-    now = time.time()
     for d in new[:MAX_ALERTS_PER_RUN]:
         d["detected"] = now
         if post_to_discord(d):
