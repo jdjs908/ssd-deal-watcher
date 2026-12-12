@@ -17,9 +17,8 @@ from pathlib import Path
 import requests
 
 # ----------------------- SETTINGS (edit these) -----------------------
-MAX_PER_TB = 100.0            # max dollars per terabyte...
-MAX_TOTAL_PRICE = 220.0       # ...OR any drive (MIN_TB or bigger) at or under this total price
-MIN_DEAL_SCORE_OVER_CAP = 0.0 # optional: drives over the $/TB cap (let in by the total price) need at least this deal score
+MAX_PER_TB = 110.0            # max dollars per terabyte (1TB up to $110, 2TB up to $220)
+MAX_TOTAL_PRICE = 300.0       # absolute ceiling for any drive, however large (4TB+ drives)
 MIN_TB = 1.0                  # smallest drive size to consider
 MAX_ALERTS_PER_RUN = 15       # keeps the first run from flooding Discord
 ALLOW_NVME = True             # M.2 NVMe SSDs (plug straight into the motherboard)
@@ -209,19 +208,16 @@ def evaluate_reason(item):
         return None, "under minimum size"
     per_tb = price / tb
     quality = is_quality(kind, n)
-    within_cap = per_tb <= MAX_PER_TB or price <= MAX_TOTAL_PRICE
-    if not within_cap:
+    if per_tb > MAX_PER_TB or price > MAX_TOTAL_PRICE:
         if quality:
             NEAR_MISSES.append((per_tb, name, price, item.get("source")))
-        return None, "over both the $/TB cap and the total-price cap"
+        return None, "over the price cap"
     if not quality:
         QUALITY_MISSES.append((per_tb, name, price, item.get("source")))
         return None, "not on quality list"
     if item.get("source") == "eBay" and per_tb < EBAY_MIN_PLAUSIBLE_PER_TB:
         return None, "eBay price too good to be true"
     deal = deal_score(kind, per_tb, price, item.get("regular"))
-    if per_tb > MAX_PER_TB and deal < MIN_DEAL_SCORE_OVER_CAP:
-        return None, "over the $/TB cap with a low deal score"
     perf = perf_score(kind, n)
     # sort key: mostly deal quality, with performance as a tiebreaker
     return {**item, "kind": kind, "tb": tb, "per_tb": per_tb,
