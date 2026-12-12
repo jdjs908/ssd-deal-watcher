@@ -1,47 +1,53 @@
 #!/usr/bin/env python3
 """
-SSD deal watcher -> Discord
-Alerts on quality INTERNAL SSDs (1TB+, under $X per TB) that fit a PowerSpec G541.
-Sources: Slickdeals RSS + r/buildapcsales + optional eBay Browse API + optional Google Shopping.
+Drive deal watcher -> Discord
+Alerts on quality INTERNAL drives (1TB+, under $X per TB) that fit a PowerSpec G541.
+Sources: Best Buy API + Slickdeals RSS.
 """
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 import json
 import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import requests
 
 # ----------------------- SETTINGS (edit these) -----------------------
 MAX_PER_TB = 100.0            # max dollars per terabyte
-MIN_TB = 1.0                  # smallest SSD size to consider
-MAX_ALERTS_PER_RUN = 15       # keeps runs from flooding Discord
-MAX_DEAL_AGE_HOURS = 48.0     # skip feed items older than this (set to 0 to disable age filter)
+MIN_TB = 1.0                  # smallest drive size to consider
+MAX_ALERTS_PER_RUN = 15       # keeps the first run from flooding Discord
 ALLOW_NVME = True             # M.2 NVMe SSDs (plug straight into the motherboard)
 ALLOW_SATA_SSD = True         # 2.5" SATA SSDs (uses the SATA cables in the PC box)
+ALLOW_HDD = False            # 3.5" hard drives - OFF (SSDs only)
 ALLOW_UNKNOWN_BRANDS = False  # False = only alert on models from the quality lists below
 
-# eBay reputation & listing guardrails (used when EBAY_OAUTH_TOKEN is set)
-MIN_EBAY_FEEDBACK_PCT = 99.5
-MIN_EBAY_FEEDBACK_SCORE = 250
+MAX_DEAL_AGE_HOURS = 48       # ignore deal posts older than this (Slickdeals / Reddit)
 
-# "Typical" street price per TB for each SSD type. A drive priced at this level
+# eBay safety rules (only used if eBay keys are set): brand-new items from proven sellers only
+EBAY_MIN_FEEDBACK_PCT = 99.0
+EBAY_MIN_FEEDBACK_COUNT = 1000
+EBAY_REQUIRE_TOP_RATED = True
+EBAY_MIN_PLAUSIBLE_PER_TB = 25.0   # cheaper than this per TB on eBay looks like a fake/scam
+
+# "Typical" street price per TB for each drive type. A drive priced at this level
 # scores about 5/10 on deal quality; half this price scores about 7.5/10.
-TYPICAL_PER_TB = {"nvme": 110.0, "sata_ssd": 110.0}
+# These are starting guesses - adjust them as you learn what prices are normal.
+TYPICAL_PER_TB = {"nvme": 110.0, "sata_ssd": 110.0, "hdd": 30.0}
 # ---------------------------------------------------------------------
 
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "")
+BESTBUY_KEY = os.environ.get("BESTBUY_API_KEY", "")
 SERPAPI_KEY = os.environ.get("SERPAPI_KEY", "")      # optional: Google Shopping (Amazon, Walmart, Newegg...)
-SERPAPI_RUN = os.environ.get("SERPAPI_RUN", "0") == "1"  # only true on the scheduled runs that use it
-EBAY_OAUTH_TOKEN = os.environ.get("EBAY_OAUTH_TOKEN", "")
-EBAY_RUN = os.environ.get("EBAY_RUN", "0") == "1"
+EBAY_ID = os.environ.get("EBAY_CLIENT_ID", "")           # optional: eBay Browse API
+EBAY_SECRET = os.environ.get("EBAY_CLIENT_SECRET", "")
+SERPAPI_RUN = os.environ.get("SERPAPI_RUN", "0") == "1"  # only true on the few scheduled runs that use it
 SEEN_FILE = Path("seen.json")
 HEADERS = {"User-Agent": "Mozilla/5.0 (drive-deal-bot)"}
 
-ALLOWED = {"nvme": ALLOW_NVME, "sata_ssd": ALLOW_SATA_SSD}
+ALLOWED = {"nvme": ALLOW_NVME, "sata_ssd": ALLOW_SATA_SSD, "hdd": ALLOW_HDD}
 
 # Models/lines considered "high quality" (lowercase substrings).
 GOOD = {
@@ -55,6 +61,10 @@ GOOD = {
         "mp600", "mp700", "nm790", "nm800",
     ],
     "sata_ssd": ["870 evo", "mx500", "kc600", "ultra 3d"],
+    "hdd": [
+        "ironwolf", "exos", "red plus", "red pro", "wd gold", "wd black",
+        "n300", "x300", "ultrastar", "barracuda pro",
+    ],
 }
 
 # Budget lines to always skip (DRAM-less / QLC / low endurance).
@@ -64,24 +74,19 @@ AVOID = re.compile(
     re.I,
 )
 
-# Things that are not internal SSDs for a desktop.
+# Things that are not internal drives for a desktop.
 EXCLUDE = re.compile(
     r"external|portable|usb|passport|elements|expansion|backup plus|game drive|refurb|"
     r"renewed|recertified|open.?box|laptop|notebook|enclosure|dock|xbox|steam deck|"
     r"skyhawk|surveillance|micro ?sd|sd card|flash drive|thumb|\bcable\b|adapter|"
-    r"\b\d[- ]?pack\b|bundle|\bhdd\b|hard drive|hard disk|\d{4}\s*rpm",
+    r"\b\d[- ]?pack\b|bundle|22110|\bused\b|for parts|parts only|not working|broken|"
+    r"as.is|untested|damaged|pre.?owned|expired",
     re.I,
 )
 
-# Extra title screen for non-retail / defective / gray-market listings on marketplaces.
-BAD_EBAY_TITLE = re.compile(
-    r"\bfor parts\b|\bas.?is\b|\bnot working\b|\bbroken\b|\bdefective\b|"
-    r"\bdamaged\b|\btray\b|\bbulk\b|\bno warranty\b|\bimport\b",
-    re.I,
-)
-
-# SSD performance score, 0-10 (first match wins, so list specific names first).
-# 10 = fastest consumer PCIe 5.0 drives, ~5 = good SATA SSD.
+# Drive performance score, 0-10 (first match wins, so list specific names first).
+# 10 = fastest consumer PCIe 5.0 drives, ~5 = good SATA SSD, ~3 = fast hard drive.
+# These are my estimates from each model's rated speeds, not benchmark results.
 PERF = {
     "nvme": [
         ("9100 pro", 10), ("t705", 10), ("sn8100", 10),
@@ -93,59 +98,45 @@ PERF = {
         ("990 evo plus", 7.5),
     ],
     "sata_ssd": [("870 evo", 5.5), ("mx500", 5), ("kc600", 5), ("ultra 3d", 4.5)],
+    "hdd": [
+        ("ironwolf pro", 3.5), ("exos", 3.5), ("wd black", 3.5), ("red pro", 3.5),
+        ("wd gold", 3.5), ("n300", 3.5), ("x300", 3.5), ("ultrastar", 3.5),
+        ("barracuda pro", 3.5), ("ironwolf", 3), ("red plus", 2.5),
+    ],
 }
-DEFAULT_PERF = {"nvme": 6, "sata_ssd": 4.5}
+DEFAULT_PERF = {"nvme": 6, "sata_ssd": 4.5, "hdd": 2.5}
 
 # Skip marketplaces where fake or gray-market SSDs are common.
 BAD_STORES = re.compile(r"aliexpress|temu|alibaba|dhgate|wish\.com|mercari|offerup", re.I)
+# Google Shopping results are only accepted from these established retailers / manufacturers.
+TRUSTED_STORES = re.compile(
+    r"amazon|walmart|best ?buy|newegg|b ?& ?h|micro ?center|costco|target|adorama|"
+    r"crucial|samsung|western digital|wd store|sandisk|kingston|seagate|corsair|dell", re.I)
 
 FIT_NOTE = {
     "nvme": "M.2 NVMe (2280) - board has 3 M.2 slots: Gen5x4, Gen4x4, Gen3x2. Fast drives want a Gen5/Gen4 slot",
     "sata_ssd": '2.5" SATA SSD - uses the SATA cables included with the PC',
+    "hdd": '3.5" hard drive - needs a free 3.5" bay + SATA cable/power',
 }
-LABEL = {"nvme": "M.2 NVMe SSD", "sata_ssd": "SATA SSD"}
-COLOR = {"nvme": 0x3498DB, "sata_ssd": 0x2ECC71}
+LABEL = {"nvme": "M.2 NVMe SSD", "sata_ssd": "SATA SSD", "hdd": "Hard drive"}
+COLOR = {"nvme": 0x3498DB, "sata_ssd": 0x2ECC71, "hdd": 0xE67E22}
 
 
-# ----------------------------- time & parsing -----------------------------
-def parse_feed_time(raw):
-    """Parse RFC-2822 or ISO-8601 feed timestamp into a timezone-aware UTC datetime."""
-    if not raw:
-        return None
-    s = raw.strip()
-    try:
-        dt = parsedate_to_datetime(s)
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except Exception:
-        pass
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except Exception:
-        return None
-
-
-def is_stale(published_dt, now_dt):
-    if MAX_DEAL_AGE_HOURS <= 0 or published_dt is None:
-        return False
-    age_hours = (now_dt - published_dt).total_seconds() / 3600.0
-    return age_hours > MAX_DEAL_AGE_HOURS
-
-
-def format_active_since(dt):
-    """Format a UTC datetime for Discord display (both relative and UTC)."""
-    unix_ts = int(dt.timestamp())
-    return f"<t:{unix_ts}:R> ({dt.strftime('%Y-%m-%d %H:%M UTC')})"
-
-
+# ----------------------------- parsing -----------------------------
 def classify(n):
-    """Return 'nvme', 'sata_ssd', or None. n is lowercase."""
+    """Return 'nvme', 'sata_ssd', 'hdd' or None. n is lowercase."""
     if re.search(r"m\.?2", n) and "sata" in n and "nvme" not in n:
         return None  # M.2 SATA: compatibility unclear, skip
     if re.search(r"\bssd\b|solid state|nvme|m\.2", n):
         if re.search(r"nvme|m\.2|pcie", n):
             return "nvme"
         return "sata_ssd"
+    if re.search(
+        r"\bhdd\b|hard drive|hard disk|\d{4}\s*rpm|ironwolf|exos|barracuda|"
+        r"red (?:plus|pro)|\bn300\b|\bx300\b|ultrastar",
+        n,
+    ):
+        return "hdd"
     return None
 
 
@@ -181,17 +172,19 @@ def perf_score(kind, n):
     return float(DEFAULT_PERF[kind])
 
 
-def evaluate(item, now_dt):
+def evaluate(item):
     name = item["name"]
     n = name.lower()
     price = item.get("price")
     if not price or price <= 0 or EXCLUDE.search(n):
         return None
-    if BAD_STORES.search(item.get("store", "")):
+    store = item.get("store", "") or ""
+    if BAD_STORES.search(store):
         return None
-    published_dt = item.get("published_dt")
-    if is_stale(published_dt, now_dt):
+    if item.get("source") == "Google Shopping" and not TRUSTED_STORES.search(store):
         return None
+    if re.search("ebay", store, re.I) and item.get("source") != "eBay":
+        return None  # eBay is only allowed through the vetted-seller check
     kind = classify(n)
     if kind is None or not ALLOWED[kind]:
         return None
@@ -203,23 +196,55 @@ def evaluate(item, now_dt):
     per_tb = price / tb
     if per_tb > MAX_PER_TB:
         return None
+    if item.get("source") == "eBay" and per_tb < EBAY_MIN_PLAUSIBLE_PER_TB:
+        return None
     deal = deal_score(kind, per_tb, price, item.get("regular"))
     perf = perf_score(kind, n)
-    return {
-        **item,
-        "kind": kind,
-        "tb": tb,
-        "per_tb": per_tb,
-        "deal": deal,
-        "perf": perf,
-        "published_dt": published_dt or now_dt,
-        "rank": deal * 0.6 + perf * 0.4,
-    }
+    # sort key: mostly deal quality, with performance as a tiebreaker
+    return {**item, "kind": kind, "tb": tb, "per_tb": per_tb,
+            "deal": deal, "perf": perf, "rank": deal * 0.6 + perf * 0.4}
 
 
 # ----------------------------- sources -----------------------------
+def fetch_bestbuy():
+    if not BESTBUY_KEY:
+        print("No BESTBUY_API_KEY set - skipping Best Buy.")
+        return []
+    searches = ["nvme&search=ssd", "internal&search=ssd", "m.2&search=ssd"]
+    out = []
+    for s in searches:
+        url = (
+            f"https://api.bestbuy.com/v1/products(search={s}"
+            f"&salePrice>=40&salePrice<=900&onlineAvailability=true)"
+        )
+        params = {
+            "apiKey": BESTBUY_KEY,
+            "format": "json",
+            "pageSize": 100,
+            "sort": "salePrice.asc",
+            "show": "sku,name,salePrice,regularPrice,url,customerReviewAverage,customerReviewCount",
+        }
+        try:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=30)
+            r.raise_for_status()
+            for p in r.json().get("products", []):
+                out.append({
+                    "id": f"bb-{p['sku']}",
+                    "name": p.get("name", ""),
+                    "price": p.get("salePrice"),
+                    "regular": p.get("regularPrice"),
+                    "url": p.get("url"),
+                    "source": "Best Buy", "store": "Best Buy", "posted": None,
+                    "rating": p.get("customerReviewAverage"),
+                })
+        except Exception as e:  # keep going if one source/query fails
+            print(f"Best Buy query failed ({s}): {e}")
+        time.sleep(0.5)
+    return out
+
+
 def fetch_slickdeals():
-    queries = ["nvme ssd", "internal ssd 2tb", "sata ssd"]
+    queries = ["nvme ssd", "internal ssd 2tb", "internal ssd 4tb", "sata ssd 2tb"]
     out = []
     for q in queries:
         try:
@@ -235,7 +260,11 @@ def fetch_slickdeals():
                 title = (it.findtext("title") or "").strip()
                 link = (it.findtext("link") or "").strip()
                 guid = (it.findtext("guid") or link).strip()
-                pub_raw = (it.findtext("pubDate") or "").strip()
+                posted = None
+                try:
+                    posted = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
+                except Exception:
+                    pass
                 m = re.search(r"\$\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,2})?)", title)
                 if not m:
                     continue
@@ -245,10 +274,8 @@ def fetch_slickdeals():
                     "price": float(m.group(1).replace(",", "")),
                     "regular": None,
                     "url": link,
-                    "source": "Slickdeals",
-                    "store": "",
+                    "source": "Slickdeals", "store": "", "posted": posted,
                     "rating": None,
-                    "published_dt": parse_feed_time(pub_raw),
                 })
         except Exception as e:
             print(f"Slickdeals query failed ({q}): {e}")
@@ -261,106 +288,35 @@ def fetch_reddit():
     out = []
     ns = {"a": "http://www.w3.org/2005/Atom"}
     try:
-        r = requests.get(
-            "https://www.reddit.com/r/buildapcsales/new.rss?limit=100",
-            headers=HEADERS,
-            timeout=30,
-        )
+        r = requests.get("https://www.reddit.com/r/buildapcsales/new.rss?limit=100",
+                         headers=HEADERS, timeout=30)
         r.raise_for_status()
         root = ET.fromstring(r.content)
         for e in root.findall("a:entry", ns):
             title = (e.findtext("a:title", "", ns) or "").strip()
             link_el = e.find("a:link", ns)
             link = link_el.get("href") if link_el is not None else ""
-            updated_raw = (e.findtext("a:updated", "", ns) or e.findtext("a:published", "", ns) or "").strip()
             m = re.search(r"\$\s?(\d{1,4}(?:,\d{3})*(?:\.\d{1,2})?)", title)
             if not m:
                 continue
+            posted = None
+            stamp = e.findtext("a:published", "", ns) or e.findtext("a:updated", "", ns)
+            try:
+                posted = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+            except Exception:
+                pass
             store = ""
             sm = re.search(r"(?:@|\(|\[)\s*([A-Za-z0-9 .&'-]{2,25})\s*[)\]]?\s*$", title)
             if sm:
                 store = sm.group(1).strip()
             out.append({
                 "id": f"rd-{e.findtext('a:id', link, ns)}",
-                "name": title,
-                "price": float(m.group(1).replace(",", "")),
-                "regular": None,
-                "url": link,
-                "source": "r/buildapcsales",
-                "store": store,
-                "rating": None,
-                "published_dt": parse_feed_time(updated_raw),
+                "name": title, "price": float(m.group(1).replace(",", "")),
+                "regular": None, "url": link, "source": "r/buildapcsales",
+                "store": store, "rating": None, "posted": posted,
             })
     except Exception as ex:
         print(f"Reddit feed failed: {ex}")
-    return out
-
-
-def fetch_ebay():
-    """Optional: eBay Browse API filtered to brand-new FIXED_PRICE items from reputable sellers."""
-    if not (EBAY_OAUTH_TOKEN and EBAY_RUN):
-        return []
-
-    queries = ["2TB NVMe SSD", "4TB NVMe SSD", "2TB SATA SSD", "4TB SATA SSD"]
-    headers = {
-        **HEADERS,
-        "Authorization": f"Bearer {EBAY_OAUTH_TOKEN}",
-        "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
-    }
-    out = []
-
-    for q in queries:
-        params = {
-            "q": q,
-            "filter": "conditionIds:{1000},buyingOptions:{FIXED_PRICE},deliveryCountry:US",
-            "limit": "50",
-        }
-        try:
-            r = requests.get(
-                "https://api.ebay.com/buy/browse/v1/item_summary/search",
-                params=params,
-                headers=headers,
-                timeout=30,
-            )
-            r.raise_for_status()
-            for it in r.json().get("itemSummaries", []):
-                title = (it.get("title") or "").strip()
-                if BAD_EBAY_TITLE.search(title):
-                    continue
-
-                seller = it.get("seller") or {}
-                username = seller.get("username", "")
-                try:
-                    fb_pct = float(seller.get("feedbackPercentage", 0))
-                    fb_score = int(seller.get("feedbackScore", 0))
-                except (TypeError, ValueError):
-                    continue
-
-                if fb_pct < MIN_EBAY_FEEDBACK_PCT or fb_score < MIN_EBAY_FEEDBACK_SCORE:
-                    continue
-
-                price_info = it.get("price") or {}
-                try:
-                    price = float(price_info["value"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-
-                item_web_url = it.get("itemWebUrl", "")
-                out.append({
-                    "id": f"eb-{it.get('itemId') or item_web_url}",
-                    "name": title,
-                    "price": price,
-                    "regular": None,
-                    "url": item_web_url,
-                    "source": "eBay",
-                    "store": f"eBay ({username})" if username else "eBay",
-                    "rating": None,
-                    "published_dt": None,
-                })
-        except Exception as e:
-            print(f"eBay query failed ({q}): {e}")
-        time.sleep(0.5)
-
     return out
 
 
@@ -369,21 +325,13 @@ def fetch_google_shopping():
     Uses paid-tier search credits, so it only runs on the scheduled runs flagged SERPAPI_RUN=1."""
     if not (SERPAPI_KEY and SERPAPI_RUN):
         return []
-    queries = ["2TB NVMe SSD", "4TB NVMe SSD", "2TB SATA SSD", "4TB SATA SSD"]
+    queries = ["1TB NVMe SSD", "2TB NVMe SSD", "4TB NVMe SSD", "2TB SATA SSD"]
     out = []
     for q in queries:
         try:
-            r = requests.get(
-                "https://serpapi.com/search.json",
-                params={
-                    "engine": "google_shopping",
-                    "q": q,
-                    "gl": "us",
-                    "hl": "en",
-                    "api_key": SERPAPI_KEY,
-                },
-                timeout=60,
-            )
+            r = requests.get("https://serpapi.com/search.json",
+                             params={"engine": "google_shopping", "q": q, "gl": "us", "hl": "en",
+                                     "api_key": SERPAPI_KEY}, timeout=60)
             r.raise_for_status()
             for p in r.json().get("shopping_results", []):
                 price = p.get("extracted_price")
@@ -391,14 +339,11 @@ def fetch_google_shopping():
                     continue
                 out.append({
                     "id": f"gs-{p.get('product_id') or (p.get('title','') + '|' + p.get('source',''))}",
-                    "name": p.get("title", ""),
-                    "price": float(price),
+                    "name": p.get("title", ""), "price": float(price),
                     "regular": p.get("extracted_old_price"),
                     "url": p.get("product_link") or p.get("link", ""),
-                    "source": "Google Shopping",
-                    "store": p.get("source", ""),
+                    "source": "Google Shopping", "store": p.get("source", ""), "posted": None,
                     "rating": p.get("rating"),
-                    "published_dt": None,
                 })
         except Exception as ex:
             print(f"Google Shopping query failed ({q}): {ex}")
@@ -406,44 +351,99 @@ def fetch_google_shopping():
     return out
 
 
+def fetch_ebay():
+    """Optional: eBay Browse API. Brand-new, fixed-price items from top-rated, high-feedback sellers only."""
+    if not (EBAY_ID and EBAY_SECRET):
+        return []
+    out = []
+    try:
+        t = requests.post(
+            "https://api.ebay.com/identity/v1/oauth2/token",
+            auth=(EBAY_ID, EBAY_SECRET),
+            data={"grant_type": "client_credentials", "scope": "https://api.ebay.com/oauth/api_scope"},
+            timeout=30,
+        )
+        t.raise_for_status()
+        token = t.json()["access_token"]
+    except Exception as ex:
+        print(f"eBay login failed: {ex}")
+        return []
+    for q in ["1TB NVMe SSD", "2TB NVMe SSD", "4TB NVMe SSD", "2TB SATA SSD"]:
+        try:
+            r = requests.get(
+                "https://api.ebay.com/buy/browse/v1/item_summary/search",
+                headers={"Authorization": f"Bearer {token}", "X-EBAY-C-MARKETPLACE-ID": "EBAY_US"},
+                params={
+                    "q": q, "limit": 100, "sort": "price",
+                    "filter": "conditionIds:{1000},buyingOptions:{FIXED_PRICE},deliveryCountry:US,"
+                              "priceCurrency:USD,price:[40..900]",
+                },
+                timeout=30,
+            )
+            r.raise_for_status()
+            for p in r.json().get("itemSummaries", []):
+                seller = p.get("seller") or {}
+                try:
+                    pct = float(seller.get("feedbackPercentage", "0"))
+                    cnt = int(seller.get("feedbackScore", 0))
+                    price = float(p["price"]["value"])
+                except Exception:
+                    continue
+                if pct < EBAY_MIN_FEEDBACK_PCT or cnt < EBAY_MIN_FEEDBACK_COUNT:
+                    continue
+                if EBAY_REQUIRE_TOP_RATED and not p.get("topRatedBuyingExperience"):
+                    continue
+                if (p.get("condition") or "").strip().lower() != "new":
+                    continue
+                # Buy It Now only: skip anything that is, or can become, an auction
+                bo = p.get("buyingOptions") or []
+                if "FIXED_PRICE" not in bo or "AUCTION" in bo:
+                    continue
+                ship = 0.0
+                opts = p.get("shippingOptions") or []
+                if opts and opts[0].get("shippingCost"):
+                    try:
+                        ship = float(opts[0]["shippingCost"].get("value", 0) or 0)
+                    except Exception:
+                        ship = 0.0
+                out.append({
+                    "id": f"eb-{p.get('itemId')}", "name": p.get("title", ""), "price": price + ship,
+                    "regular": None, "url": p.get("itemWebUrl", ""), "source": "eBay",
+                    "store": f"eBay seller {seller.get('username', '?')} ({pct:g}%, {cnt:,} feedback)",
+                    "rating": None, "posted": None,
+                })
+        except Exception as ex:
+            print(f"eBay query failed ({q}): {ex}")
+        time.sleep(0.5)
+    return out
+
+
+def is_fresh(item):
+    """Deal posts (Slickdeals / Reddit) older than MAX_DEAL_AGE_HOURS are ignored."""
+    posted = item.get("posted")
+    return posted is None or (time.time() - posted) <= MAX_DEAL_AGE_HOURS * 3600
+
+
 # ----------------------------- state + Discord -----------------------------
 def load_seen():
     try:
-        raw = json.loads(SEEN_FILE.read_text())
-        if not isinstance(raw, dict):
-            return {}
-        normalized = {}
-        for k, v in raw.items():
-            if isinstance(v, dict):
-                normalized[k] = v
-            else:
-                normalized[k] = {"price": float(v), "first_seen": None}
-        return normalized
+        return json.loads(SEEN_FILE.read_text())
     except Exception:
         return {}
 
 
 def save_seen(seen):
-    if len(seen) > 3000:
+    if len(seen) > 3000:  # keep the file small
         seen = dict(list(seen.items())[-3000:])
     SEEN_FILE.write_text(json.dumps(seen, indent=0))
 
 
 def is_new(deal, seen):
-    entry = seen.get(deal["id"])
-    if not entry or entry.get("price") is None:
-        return True
-    return deal["price"] <= float(entry["price"]) * 0.90  # new listing, or 10%+ price drop
+    old = seen.get(deal["id"])
+    return old is None or deal["price"] <= old * 0.90  # new listing, or 10%+ price drop
 
 
-def active_since_display(deal, seen):
-    entry = seen.get(deal["id"]) or {}
-    saved_ts = parse_feed_time(entry.get("first_seen"))
-    dt = deal.get("published_dt") or saved_ts or datetime.now(timezone.utc)
-    return format_active_since(dt)
-
-
-def post_to_discord(deal, seen):
+def post_to_discord(deal):
     fields = [
         {"name": "Price", "value": f"${deal['price']:,.2f}", "inline": True},
         {"name": "Per TB", "value": f"${deal['per_tb']:,.2f}", "inline": True},
@@ -452,9 +452,17 @@ def post_to_discord(deal, seen):
         {"name": "Type", "value": LABEL[deal["kind"]], "inline": True},
         {"name": "Size", "value": f"{deal['tb']:g} TB", "inline": True},
         {"name": "Store", "value": deal.get("store") or deal["source"], "inline": True},
-        {"name": "Active since", "value": active_since_display(deal, seen), "inline": False},
         {"name": "Fits your G541?", "value": FIT_NOTE[deal["kind"]], "inline": False},
     ]
+    posted = deal.get("posted")
+    if posted:
+        when_val = f"<t:{int(posted)}:f> (<t:{int(posted)}:R>)"
+        when_name = "Deal went active"
+    else:
+        ts = int(deal.get("detected", time.time()))
+        when_val = f"<t:{ts}:f> (<t:{ts}:R>)"
+        when_name = "Live price first seen"
+    fields.append({"name": when_name, "value": when_val, "inline": False})
     if deal.get("regular") and deal["regular"] > deal["price"]:
         fields.insert(1, {"name": "Was", "value": f"${deal['regular']:,.2f}", "inline": True})
     if deal.get("rating"):
@@ -478,14 +486,16 @@ def post_to_discord(deal, seen):
 
 
 def main():
-    now_dt = datetime.now(timezone.utc)
     seen = load_seen()
-    items = fetch_slickdeals() + fetch_reddit() + fetch_ebay() + fetch_google_shopping()
+    items = fetch_bestbuy() + fetch_slickdeals() + fetch_reddit() + fetch_google_shopping() + fetch_ebay()
     print(f"Fetched {len(items)} listings")
 
+    fresh = [it for it in items if is_fresh(it)]
+    print(f"{len(items) - len(fresh)} old deal posts ignored")
+
     deals = {}
-    for it in items:
-        d = evaluate(it, now_dt)
+    for it in fresh:
+        d = evaluate(it)
         if d:
             deals[d["id"]] = d
     print(f"{len(deals)} match your criteria")
@@ -494,11 +504,11 @@ def main():
     new.sort(key=lambda d: d["rank"], reverse=True)
     print(f"{len(new)} are new")
 
+    now = time.time()
     for d in new[:MAX_ALERTS_PER_RUN]:
-        if post_to_discord(d, seen):
-            existing = seen.get(d["id"]) or {}
-            first_seen = existing.get("first_seen") or d["published_dt"].isoformat()
-            seen[d["id"]] = {"price": d["price"], "first_seen": first_seen}
+        d["detected"] = now
+        if post_to_discord(d):
+            seen[d["id"]] = d["price"]
         time.sleep(1)
     save_seen(seen)
 
