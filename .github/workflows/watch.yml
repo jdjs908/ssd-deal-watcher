@@ -5,6 +5,11 @@ on:
     - cron: "*/15 * * * *"   # every 15 minutes: Best Buy, Slickdeals, Reddit
     - cron: "0 14,2 * * *"   # twice a day: also runs the optional Google Shopping search
   workflow_dispatch:          # lets you press "Run workflow" manually
+    inputs:
+      backtest:
+        description: "One-time backtest (allows old deals, ignores the seen list, posts a report)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write             # needed so the bot can save seen.json
@@ -30,6 +35,7 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           BESTBUY_API_KEY: ${{ secrets.BESTBUY_API_KEY }}
+          BACKTEST: ${{ inputs.backtest && '1' || '0' }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
           EBAY_CLIENT_ID: ${{ secrets.EBAY_CLIENT_ID }}
           EBAY_CLIENT_SECRET: ${{ secrets.EBAY_CLIENT_SECRET }}
@@ -37,6 +43,7 @@ jobs:
         run: python watcher.py
 
       - name: Save seen deals
+        if: ${{ !inputs.backtest }}
         run: |
           git config user.name "drive-deal-bot"
           git config user.email "drive-deal-bot@users.noreply.github.com"
